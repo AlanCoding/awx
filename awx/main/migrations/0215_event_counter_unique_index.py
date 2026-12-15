@@ -7,50 +7,43 @@ SystemJobEvent. The same conversion is applied to each, so it is generated in a 
 EVENT_TABLES.
 
 The unique index has the same columns as the old non-unique (<fk>, job_created, counter)
-index, so it replaces it. The goal on PostgreSQL is:
+index, so it replaces it. On PostgreSQL, partitions that exist at upgrade time keep the old
+index, so reading the events of a pre-upgrade job by counter stays fast; partitions created
+afterwards get only the unique index; and no index is built and no event row is read. Each
+partition's copy of the old index is attached to the parent's index, and dropping the parent's
+index drops every copy, so per table:
 
-  * partitions that exist at upgrade time keep the old non-unique index, so reading the
-    stdout of a pre-upgrade job is as fast as before;
-  * partitions created after the upgrade get only the new unique index;
-  * no index is built, and no event row is read, during the upgrade.
-
-Each partition's copy of the old index is attached to the parent's index, and Postgres can
-neither drop nor detach one copy by itself: dropping the parent's index drops every copy. So,
-per table:
-
-  1. DETACH PARTITION ... CONCURRENTLY every partition. Its copy of the old index becomes a
-     standalone index, and Postgres adds a validated CHECK constraint holding its bounds.
-  2. DROP the old index on the parent. No partition is attached, so no copy goes with it.
-  3. ATTACH each partition again. The CHECK constraint implies the partition bounds, so
-     Postgres does not scan the partition, and the parent has no index left to build on it.
+  1. Detach every partition, CONCURRENTLY. Its copy of the old index becomes a standalone
+     index, and Postgres adds a validated CHECK constraint matching its bounds.
+  2. RemoveIndex the old index. With no partition attached, no copy goes with it.
+  3. Attach the partitions again. The CHECK constraint implies their bounds, so Postgres does
+     not scan them, and the parent has no index left to build on them.
   4. CREATE UNIQUE INDEX ... ON ONLY the parent. It is instant and leaves the existing
-     partitions alone, which may hold duplicate rows from before; every partition attached
-     afterwards gets it. Postgres reports the parent index as invalid until cleanup has
-     dropped every partition that predates it. job_created is the partition key, so a
-     duplicate can never span partitions.
+     partitions alone, which may hold duplicate rows; every partition attached afterwards gets
+     it. That is why it comes after step 3: attaching a partition builds every index of the
+     parent on it. Postgres reports the parent index as invalid until cleanup has dropped every partition
+     that predates it. job_created is the partition key, so a duplicate can never span
+     partitions. In model state it is a UniqueConstraint with positional F() expressions, so
+     Django manages it as CREATE/DROP INDEX; SeparateDatabaseAndState adds the ONLY keyword,
+     which is the one difference from the DDL Django would emit.
 
-DETACH ... CONCURRENTLY cannot run inside a transaction, so this migration is not atomic.
-Between steps 1 and 3 the events of a detached partition are not visible through the parent
-table; the controller is down while it migrates, so nothing reads them. If the migration is
-interrupted, running it again finishes the job: step 1 finalizes a pending detach, and step 3
-reattaches every <table>_YYYYMMDD_HH table it finds detached, taking the bounds from the
-CHECK constraint that DETACH left on it.
+DETACH ... CONCURRENTLY cannot run in a transaction, so this migration is not atomic. While a
+partition is detached its events are not visible through the parent table; the controller is
+down while it migrates. Running the migration again finishes an interrupted run: a table
+that already has its unique index is done and skipped (attaching would build the unique index
+on its old partitions), step 1 finalizes a pending detach, step 2 is DROP INDEX IF EXISTS, and
+step 3 attaches every <table>_YYYYMMDD_HH table that is not attached, with the hour its name
+gives, as create_partition does.
 
-A database that ran an earlier version of this migration already has the unique index ON ONLY
-the parent, attached to the partitions created since. It is dropped first; those partitions
-still have the old index, so they keep it like every other existing partition.
+Reversed, RemoveIndex creates the old index on the parent, which adopts each partition's
+standalone copy and builds it only on partitions created since.
 
-In model state, the unique index is a UniqueConstraint with positional F() expressions (not
-fields=), so Django manages it as CREATE UNIQUE INDEX / DROP INDEX rather than ALTER TABLE
-ADD/DROP CONSTRAINT, and the old Index is removed. Both are in SeparateDatabaseAndState because
-the DDL above is not what Django would emit.
-
-SQLite executes no SQL for the unique index and only drops the old index (which earlier table
-rewrites may already have dropped). SQL Server drops the old index and gets no unique index;
-enforcing uniqueness there is deferred to AAP-105956.
+SQLite executes no SQL for steps 1, 3 and 4. SQL Server drops the old index and gets no unique
+index; enforcing uniqueness there is deferred to AAP-105956.
 """
 
 import re
+from datetime import datetime, timedelta, timezone
 
 from django.db import migrations, models
 
@@ -66,91 +59,76 @@ EVENT_TABLES = (
     ('main_systemjobevent', 'system_job_id', 'main_system_system__73537a_idx'),
 )
 
-_CHECK_BOUNDS = re.compile(r"job_created >= '([^']+)'::timestamp with time zone\) AND \(job_created < '([^']+)'::timestamp with time zone\)")
+
+def _attached_partitions(schema_editor, table):
+    """{name: detach pending} of every partition attached to table."""
+    with schema_editor.connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT c.relname, i.inhdetachpending FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = %s::regclass',
+            [table],
+        )
+        return dict(cursor.fetchall())
 
 
-def _attached_partitions(cursor, table):
-    """(name, detach pending) of every partition attached to table."""
-    cursor.execute(
-        'SELECT c.relname, i.inhdetachpending FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = %s::regclass ORDER BY c.relname',
-        [table],
-    )
-    return cursor.fetchall()
+def _is_done(schema_editor, table, uniq_name):
+    """Whether an earlier, interrupted run already finished table."""
+    with schema_editor.connection.cursor() as cursor:
+        return uniq_name in schema_editor.connection.introspection.get_constraints(cursor, table)
 
 
-def _detached_partitions(cursor, table):
-    """(name, bound clause) of every <table>_YYYYMMDD_HH table that is not attached to table.
+def _detach_partitions(table, uniq_name):
+    def detach(apps, schema_editor):
+        if _is_done(schema_editor, table, uniq_name):
+            return
+        for name, pending in _attached_partitions(schema_editor, table).items():
+            mode = 'FINALIZE' if pending else 'CONCURRENTLY'
+            schema_editor.execute(f'ALTER TABLE {schema_editor.quote_name(table)} DETACH PARTITION {schema_editor.quote_name(name)} {mode}')
 
-    The bound clause comes from the CHECK constraint that DETACH ... CONCURRENTLY left on it;
-    a table without one was not detached by this migration and is left alone.
-    """
-    cursor.execute(
-        "SELECT c.relname, pg_get_constraintdef(k.oid) FROM pg_class c "
-        "JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "JOIN pg_constraint k ON k.conrelid = c.oid AND k.contype = 'c' AND k.convalidated "
-        "WHERE n.nspname = current_schema() AND c.relkind = 'r' AND NOT c.relispartition AND c.relname ~ %s "
-        "ORDER BY c.relname",
-        [f'^{table}_[0-9]{{8}}_[0-9]{{2}}$'],
-    )
-    found = []
-    for name, check in cursor.fetchall():
-        bounds = _CHECK_BOUNDS.search(check)
-        if bounds:
-            found.append((name, f"FOR VALUES FROM ('{bounds[1]}') TO ('{bounds[2]}')"))
-    return found
+    return detach
 
 
-def _swap_counter_index(table, fk_column, old_index, uniq_name):
-    """RunPython code that swaps the old index for the unique one on PostgreSQL, and its reverse."""
-
-    def forwards(apps, schema_editor):
+def _attach_partitions(table, uniq_name):
+    def attach(apps, schema_editor):
+        if _is_done(schema_editor, table, uniq_name):
+            return
+        attached = _attached_partitions(schema_editor, table)
         with schema_editor.connection.cursor() as cursor:
-            cursor.execute(f'DROP INDEX IF EXISTS "{uniq_name}"')
-            for name, pending in _attached_partitions(cursor, table):
-                cursor.execute(f'ALTER TABLE "{table}" DETACH PARTITION "{name}" {"FINALIZE" if pending else "CONCURRENTLY"}')
-            cursor.execute(f'DROP INDEX IF EXISTS "{old_index}"')
-            for name, bound in _detached_partitions(cursor, table):
-                cursor.execute(f'ALTER TABLE "{table}" ATTACH PARTITION "{name}" {bound}')
-            cursor.execute(f'CREATE UNIQUE INDEX IF NOT EXISTS "{uniq_name}" ON ONLY "{table}" ("{fk_column}", "job_created", "counter")')
+            names = schema_editor.connection.introspection.table_names(cursor)
+        for name in names:
+            hour = re.fullmatch(rf'{table}_(\d{{8}}_\d{{2}})', name)
+            if hour is None or name in attached:
+                continue
+            start = datetime.strptime(hour[1], '%Y%m%d_%H').replace(tzinfo=timezone.utc)
+            schema_editor.execute(
+                f'ALTER TABLE {schema_editor.quote_name(table)} ATTACH PARTITION {schema_editor.quote_name(name)} FOR VALUES FROM (%s) TO (%s)',
+                [start, start + timedelta(hours=1)],
+            )
 
-    def backwards(apps, schema_editor):
-        """Creating the old index on the parent adopts each partition's standalone copy of it, and builds it only on partitions created since."""
-        with schema_editor.connection.cursor() as cursor:
-            cursor.execute(f'DROP INDEX IF EXISTS "{uniq_name}"')
-            cursor.execute(f'CREATE INDEX IF NOT EXISTS "{old_index}" ON "{table}" ("{fk_column}", "job_created", "counter")')
-
-    return forwards, backwards
-
-
-class _RemoveIndexOffPostgres(dbawaremigrations.RemoveIndex):
-    """Django's RemoveIndex everywhere but PostgreSQL, where the swap above drops the old index."""
-
-    def database_forwards(self, app_label, schema_editor, from_state, to_state):
-        if not schema_editor.connection.vendor.startswith('postgres'):
-            super().database_forwards(app_label, schema_editor, from_state, to_state)
-
-    def database_backwards(self, app_label, schema_editor, from_state, to_state):
-        if not schema_editor.connection.vendor.startswith('postgres'):
-            super().database_backwards(app_label, schema_editor, from_state, to_state)
+    return attach
 
 
 def _table_operations(table, fk_column, old_index):
     model_name = table.removeprefix('main_')
     fk_field = fk_column.removesuffix('_id')
     uniq_name = f'{table}_counter_uniq'
-    forwards, backwards = _swap_counter_index(table, fk_column, old_index, uniq_name)
     return [
+        dbawaremigrations.RunPython(_detach_partitions(table, uniq_name), migrations.RunPython.noop, sqlite_code=migrations.RunPython.noop),
+        dbawaremigrations.RemoveIndex(model_name=model_name, name=old_index),
+        dbawaremigrations.RunPython(_attach_partitions(table, uniq_name), migrations.RunPython.noop, sqlite_code=migrations.RunPython.noop),
         migrations.SeparateDatabaseAndState(
             database_operations=[
-                dbawaremigrations.RunPython(forwards, backwards, sqlite_code=migrations.RunPython.noop, sqlite_reverse_code=migrations.RunPython.noop),
-                _RemoveIndexOffPostgres(model_name=model_name, name=old_index),
+                dbawaremigrations.RunSQL(
+                    sql=f'CREATE UNIQUE INDEX IF NOT EXISTS "{uniq_name}" ON ONLY "{table}" ("{fk_column}", "job_created", "counter")',
+                    reverse_sql=f'DROP INDEX IF EXISTS "{uniq_name}"',
+                    sqlite_sql=dbawaremigrations.RunSQL.noop,
+                    sqlite_reverse_sql=dbawaremigrations.RunSQL.noop,
+                ),
             ],
             state_operations=[
                 migrations.AddConstraint(
                     model_name=model_name,
                     constraint=models.UniqueConstraint(models.F(fk_field), models.F('job_created'), models.F('counter'), name=uniq_name),
                 ),
-                migrations.RemoveIndex(model_name=model_name, name=old_index),
             ],
         ),
     ]
