@@ -60,6 +60,22 @@ def test_every_event_table_has_a_unique_counter_index_for_new_partitions(event_c
     assert _indexdef(OLD_COUNTER_INDEXES[table]) is None, f'{table} still has its old non-unique counter index'
 
 
+@pytest.mark.parametrize('event_class', EVENT_CLASSES)
+def test_every_partition_keeps_a_counter_index(event_class):
+    """Partitions that predate migration 0215 keep their non-unique counter index as a standalone index,
+    and later ones get the unique index, so the events of every job stay indexed by counter."""
+    table = event_class._meta.db_table
+    with connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT c.relname, count(x.indexname) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid '
+            'LEFT JOIN pg_indexes x ON x.tablename = c.relname AND x.indexdef LIKE %s '
+            'WHERE i.inhparent = %s::regclass GROUP BY c.relname',
+            [f'%({event_class.JOB_REFERENCE}, job_created, counter)', table],
+        )
+        unindexed = [name for name, count in cursor.fetchall() if count == 0]
+    assert not unindexed, f'partitions of {table} without a counter index: {unindexed}'
+
+
 def test_a_new_partition_rejects_a_duplicate_event():
     """A partition made by create_partition() gets the unique index on ATTACH, so a replayed event is refused."""
     start = datetime(2031, 1, 1, 5, tzinfo=timezone.utc)  # an hour nothing else creates a partition for
